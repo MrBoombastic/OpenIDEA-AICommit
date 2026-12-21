@@ -34,28 +34,67 @@ impl Backend {
         }
     }
 
-    /// What to tell the user when the host refused the backend's permission.
-    fn denied_message(self, local_url: &str) -> String {
-        let grant = |cap: &str| {
-            format!(
-                "{} is not allowed: grant {cap} to AI Commit Message in Settings › Plugins.",
-                self.label()
-            )
-        };
+    /// The permission this backend needs, as Settings › Plugins lists it.
+    fn capability(self, local_url: &str) -> String {
         match self {
-            Self::Claude => grant("process:claude"),
-            Self::Codex => grant("process:codex"),
-            Self::Anthropic => grant("net:api.anthropic.com"),
-            Self::OpenAi => grant("net:api.openai.com"),
+            Self::Claude => "process:claude".into(),
+            Self::Codex => "process:codex".into(),
+            Self::Anthropic => "net:api.anthropic.com".into(),
+            Self::OpenAi => "net:api.openai.com".into(),
             Self::Local => match host_of(local_url) {
-                Some(host @ ("localhost" | "127.0.0.1")) => grant(&format!("net:{host}")),
-                host => format!(
-                    "The local model at {} is not allowed. Grant net:ask to AI Commit Message in \
+                Some(host @ ("localhost" | "127.0.0.1")) => format!("net:{host}"),
+                _ => "net:ask".into(),
+            },
+        }
+    }
+
+    /// What to tell the user when the host refused the backend's permission;
+    /// `reason` is the host's own explanation.
+    fn denied_message(self, local_url: &str, reason: &str) -> String {
+        let cap = self.capability(local_url);
+        let reason = reason.trim();
+        // A `process:` grant is pinned to the program file it found when it was
+        // allowed: after `claude update` (or an automatic update) the file has
+        // another hash and the IDE refuses it until it is allowed again.
+        if reason.contains("changed since it was approved")
+            || reason.contains("changed or is missing")
+        {
+            let program = reason
+                .split(" changed")
+                .next()
+                .and_then(|p| p.rsplit_once(": ").map_or(Some(p), |(_, p)| Some(p)))
+                .unwrap_or_default();
+            return format!(
+                "{} changed after you allowed it ({program}), usually because it updated itself, \
+and OpenIDEA runs only the exact file it approved. In Settings › Plugins › AI Commit Message, clear {cap} and select it again \
+(after every update of the CLI).",
+                self.label()
+            );
+        }
+        if reason.contains("not trusted") {
+            return format!(
+                "{} runs only in a trusted project: trust this project (the Trust Project banner, or \
+Settings › Appearance & Behavior › Project Trust), then try again.",
+                self.label()
+            );
+        }
+        let base = match self {
+            Self::Local if cap == "net:ask" => format!(
+                "The local model at {} is not allowed. Grant net:ask to AI Commit Message in \
 Settings › Plugins, then run Generate from the button and allow the host when asked \
 (after Deny, the IDE does not ask again for 30 seconds).",
-                    host.unwrap_or(local_url)
-                ),
-            },
+                host_of(local_url).unwrap_or(local_url)
+            ),
+            _ => format!(
+                "{} is not allowed: grant {cap} to AI Commit Message in Settings › Plugins.",
+                self.label()
+            ),
+        };
+        // The host's words, unless they only repeat the capability.
+        if reason.is_empty() || reason == cap {
+            base
+        } else {
+            format!("{base} (OpenIDEA: {reason})")
         }
     }
 }
@@ -150,7 +189,7 @@ pub fn ask(
         ),
     };
     result.map_err(|e| match e {
-        Error::Denied(_) => Error::Failed(backend.denied_message(local_url)),
+        Error::Denied(reason) => Error::Failed(backend.denied_message(local_url, &reason)),
         other => other,
     })
 }
@@ -409,7 +448,7 @@ mod tests {
     fn the_denied_message_names_a_capability_the_manifest_declares() {
         let manifest = include_str!("../plugin.toml");
         for url in ["http://localhost:1/v1", "http://127.0.0.1:1/v1"] {
-            let msg = Backend::Local.denied_message(url);
+            let msg = Backend::Local.denied_message(url, "");
             let cap = msg
                 .split("grant ")
                 .nth(1)
@@ -424,9 +463,43 @@ mod tests {
         }
         assert!(
             Backend::Local
-                .denied_message("https://llm.example.com/v1")
+                .denied_message("https://llm.example.com/v1", "")
                 .contains("net:ask")
         );
         assert!(manifest.contains("\"net:ask\""));
+    }
+
+    #[test]
+    fn an_updated_cli_says_to_allow_it_again() {
+        let msg = Backend::Claude.denied_message(
+            "",
+            "process:claude: C:\\Users\\me\\.local\\bin\\claude.exe changed since it was approved; \
+review the plugin's permissions in Settings › Plugins",
+        );
+        assert!(msg.contains("updated itself"), "{msg}");
+        assert!(
+            msg.contains("C:\\Users\\me\\.local\\bin\\claude.exe)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("clear process:claude and select it again"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn an_untrusted_project_says_to_trust_it() {
+        let msg = Backend::Codex.denied_message("", "project is not trusted for process execution");
+        assert!(msg.contains("trusted project"), "{msg}");
+        assert!(!msg.contains("grant"), "{msg}");
+    }
+
+    #[test]
+    fn other_refusals_keep_the_hosts_reason() {
+        let msg = Backend::Claude.denied_message("", "something else");
+        assert!(msg.contains("grant process:claude"), "{msg}");
+        assert!(msg.ends_with("(OpenIDEA: something else)"), "{msg}");
+        let plain = Backend::Claude.denied_message("", "process:claude");
+        assert!(!plain.contains("OpenIDEA:"), "{plain}");
     }
 }

@@ -1,12 +1,12 @@
 # OpenIDEA Plugin: AI Commit Message
 id = "mrboombastic.ai-commit"
 name = "AI Commit Message"
-version = "1.1.0"
+version = "1.2.0"
 description = "Writes the commit message from the changes you selected, with the Claude Code or Codex CLI you are already signed in to (no API key needed), or with the Anthropic API, the OpenAI API or any OpenAI-compatible server. Optional Conventional Commits check before commit."
 authors = ["MrBoombastic"]
 homepage = "https://github.com/MrBoombastic/OpenIDEA-AICommit"
 license = "MIT"
-change-notes = "1.1.0 — Plugin API 1.5. Errors and results appear as notifications of the project, with Retry and Test backend. The local model may be any HTTPS server (allowed when the IDE asks, net:ask) or 127.0.0.1. The Claude Code and Codex extra-arguments and tools settings were removed: a project's settings can no longer change how the CLIs run. 1.0.0 — First release."
+change-notes = "1.2.0 — When the IDE refuses Claude Code or Codex, the notification says why: after the CLI updated itself, clear and select process:claude (or process:codex) again; in an untrusted project, trust it first. The model sees the last 10 commit subjects of the repository as style examples (setting: Recent commits as style examples, 0 turns it off). 1.1.0 — Plugin API 1.5. Errors and results appear as notifications of the project, with Retry and Test backend. The local model may be any HTTPS server (allowed when the IDE asks, net:ask) or 127.0.0.1. The Claude Code and Codex extra-arguments and tools settings were removed: a project's settings can no longer change how the CLIs run. 1.0.0 — First release."
 categories = ["vcs", "ai"]
 icon = "icons/icon.svg"
 icon-dark = "icons/icon_dark.svg"

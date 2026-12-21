@@ -63,6 +63,9 @@ fn options() -> prompt::Options {
         max_diff_bytes: host::setting_number("maxDiffKb")
             .map(|kb| (kb.clamp(4.0, 1024.0) as usize) * 1024)
             .unwrap_or(d.max_diff_bytes),
+        history: host::setting_number("historyExamples")
+            .map(|n| n.clamp(0.0, 50.0) as usize)
+            .unwrap_or(d.history),
     }
 }
 
@@ -104,6 +107,21 @@ fn deliver(message: &str, revision: u64, project: Option<&Project>) -> Result<()
     }
 }
 
+/// Recent commit subjects of the project's repository, as style examples.
+/// Nothing when turned off, outside a project, or when the log can't be read
+/// (an untrusted project, no repository): the message is written anyway.
+fn style_examples(project: Option<&Project>, count: usize) -> Vec<String> {
+    let Some(project) = project.filter(|_| count > 0) else {
+        return Vec::new();
+    };
+    // Read a few more, since merges and fixups are left out.
+    let limit = (count * 3).min(150) as u32;
+    match project.vcs_log(None, limit) {
+        Ok(log) => prompt::style_examples(&log, count),
+        Err(_) => Vec::new(),
+    }
+}
+
 impl AiCommit {
     fn generate(&self, ctx: &Invocation) -> Result<Option<String>, Error> {
         let project = ctx.project();
@@ -125,7 +143,8 @@ impl AiCommit {
             return Err(Error::Failed("Select the files to commit first: the message is written from the included changes.".into()));
         }
         let backend = backend();
-        let user = prompt::build(&draft, &options());
+        let opts = options();
+        let user = prompt::build(&draft, &opts, &style_examples(project, opts.history));
         let task = host::begin_task(
             &format!("Writing the commit message ({})", backend.label()),
             true,
@@ -242,7 +261,7 @@ register_plugin!(AiCommit, commit_checks);
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
-    use openidea_plugin::{CommitChange, HttpResponse, ProcessOutput};
+    use openidea_plugin::{CommitChange, CommitInfo, HttpResponse, ProcessOutput};
 
     const CAPS: &[&str] = &[
         "vcs.read",
@@ -535,5 +554,69 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_updated_claude_says_to_allow_it_again() {
+        let host = host_with_draft("");
+        host.on_process("claude", |_, _| {
+            Err(Error::Denied(
+                "process:claude: C:\\Users\\me\\.local\\bin\\claude.exe changed since it was approved; \
+review the plugin's permissions in Settings › Plugins"
+                    .into(),
+            ))
+        });
+        AiCommit
+            .run_command("generate", &host.invocation(), None)
+            .unwrap();
+        let body = last_notice(&host).0;
+        assert!(
+            body.contains("clear process:claude and select it again"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn recent_subjects_are_sent_as_style_examples() {
+        let host = host_with_draft("");
+        let commit = |subject: &str| CommitInfo {
+            id: "1".into(),
+            short_id: "1".into(),
+            author: "a".into(),
+            author_email: "a@b".into(),
+            date: 0,
+            subject: subject.into(),
+            body: String::new(),
+            parents: vec!["0".into()],
+        };
+        host.set_vcs_reads(
+            vec![
+                commit("feat(auth): add OTP"),
+                commit("fix(auth): trim email"),
+            ],
+            "/repo/src/login.rs",
+            Vec::new(),
+            None,
+        );
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let sink = seen.clone();
+        host.on_process("claude", move |_, stdin| {
+            *sink.borrow_mut() = stdin.unwrap_or_default().to_owned();
+            ok("fix(auth): return the error")
+        });
+        AiCommit
+            .run_command("generate", &host.invocation(), None)
+            .unwrap();
+        let stdin = seen.borrow().clone();
+        assert!(
+            stdin.contains("feat(auth): add OTP\nfix(auth): trim email\n"),
+            "{stdin}"
+        );
+
+        host.set_setting("historyExamples", "0");
+        AiCommit
+            .run_command("generate", &host.invocation(), None)
+            .unwrap();
+        assert!(!seen.borrow().contains("Recent commit subjects"));
     }
 }

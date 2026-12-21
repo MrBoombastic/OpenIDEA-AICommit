@@ -1,6 +1,6 @@
 //! The prompt sent to the model, and cleaning up what it answers.
 
-use openidea_plugin::{CommitChange, CommitDraft};
+use openidea_plugin::{CommitChange, CommitDraft, CommitInfo};
 
 /// What the user chose in Settings › Plugins › AI Commit Message › Message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub struct Options {
     pub use_draft: bool,
     pub instructions: String,
     pub max_diff_bytes: usize,
+    /// How many recent commit subjects to show the model as style examples.
+    pub history: usize,
 }
 
 impl Default for Options {
@@ -22,6 +24,7 @@ impl Default for Options {
             use_draft: true,
             instructions: String::new(),
             max_diff_bytes: 64 * 1024,
+            history: 10,
         }
     }
 }
@@ -63,8 +66,34 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// The user message: rules, the author's hint, the file list and the diff.
-pub fn build(draft: &CommitDraft, opts: &Options) -> String {
+/// Subjects of recent commits worth copying the style of: no merges, reverts
+/// or fixups, no duplicates, each cut to one line of at most 100 characters.
+pub fn style_examples(commits: &[CommitInfo], max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in commits {
+        if out.len() >= max {
+            break;
+        }
+        let subject = c.subject.lines().next().unwrap_or_default().trim();
+        let skip = subject.is_empty()
+            || c.parents.len() > 1
+            || ["Merge ", "Revert \"", "fixup!", "squash!", "amend!"]
+                .iter()
+                .any(|p| subject.starts_with(p));
+        if skip {
+            continue;
+        }
+        let subject: String = subject.chars().take(100).collect();
+        if !out.contains(&subject) {
+            out.push(subject);
+        }
+    }
+    out
+}
+
+/// The user message: rules, the author's hint, recent subjects, the file list
+/// and the diff. `examples` are subjects from [`style_examples`].
+pub fn build(draft: &CommitDraft, opts: &Options, examples: &[String]) -> String {
     let mut p = String::new();
     p.push_str("Write the commit message for the changes below.\n\nRules:\n");
     let language = if opts.language.trim().is_empty() {
@@ -110,6 +139,19 @@ the scope is optional and short; add `!` after the type or scope for a breaking 
     let extra = opts.instructions.trim();
     if !extra.is_empty() {
         p.push_str(&format!("\nMore instructions from the author:\n{extra}\n"));
+    }
+
+    if !examples.is_empty() {
+        p.push_str(
+            "\nRecent commit subjects in this repository, newest first. Match their conventions \
+(scopes, wording, capitalization, ticket prefixes) where the rules above allow; they are examples \
+of style only, not of content:\n<<<\n",
+        );
+        for e in examples {
+            p.push_str(e);
+            p.push('\n');
+        }
+        p.push_str(">>>\n");
     }
 
     p.push_str("\nChanged files:\n");
@@ -240,7 +282,7 @@ mod tests {
                 change("img.png", None),
             ],
         );
-        let p = build(&d, &Options::default());
+        let p = build(&d, &Options::default(), &[]);
         assert!(p.contains("M src/a.rs\n"));
         assert!(p.contains("+b\n"));
         assert!(p.contains("# img.png: binary file"));
@@ -251,12 +293,12 @@ mod tests {
     #[test]
     fn uses_the_draft_as_a_hint_only_when_asked() {
         let d = draft("fix login crash", vec![change("a", Some("+x\n"))]);
-        assert!(build(&d, &Options::default()).contains("fix login crash"));
+        assert!(build(&d, &Options::default(), &[]).contains("fix login crash"));
         let off = Options {
             use_draft: false,
             ..Options::default()
         };
-        assert!(!build(&d, &off).contains("fix login crash"));
+        assert!(!build(&d, &off, &[]).contains("fix login crash"));
     }
 
     #[test]
@@ -267,7 +309,7 @@ mod tests {
             use_draft: false,
             ..Options::default()
         };
-        let p = build(&d, &off);
+        let p = build(&d, &off, &[]);
         assert!(p.contains("whole amended commit"));
         assert!(p.contains("feat: add login"));
     }
@@ -285,6 +327,7 @@ mod tests {
                 max_diff_bytes: 1024,
                 ..Options::default()
             },
+            &[],
         );
         assert!(p.contains("1 more file(s)"));
         assert!(!p.contains("+tail"));
@@ -301,7 +344,7 @@ mod tests {
             diff: Some(String::new()),
             truncated: false,
         };
-        let p = build(&draft("", vec![c]), &Options::default());
+        let p = build(&draft("", vec![c]), &Options::default(), &[]);
         assert!(p.contains("R src/old.rs -> src/main.rs"));
     }
 
@@ -315,5 +358,47 @@ mod tests {
         assert_eq!(clean("Commit message: fix: y"), "fix: y");
         assert_eq!(clean("\"docs: z\""), "docs: z");
         assert_eq!(clean("  chore: bump\r\n"), "chore: bump");
+    }
+
+    fn commit(subject: &str, parents: usize) -> CommitInfo {
+        CommitInfo {
+            id: String::new(),
+            short_id: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: 0,
+            subject: subject.into(),
+            body: String::new(),
+            parents: vec![String::new(); parents],
+        }
+    }
+
+    #[test]
+    fn style_examples_skip_merges_fixups_and_duplicates() {
+        let log = [
+            commit("feat(ui): add dark mode", 1),
+            commit("Merge branch 'main' into dev", 2),
+            commit("Merge pull request #3", 1),
+            commit("fixup! feat(ui): add dark mode", 1),
+            commit("feat(ui): add dark mode", 1),
+            commit("", 1),
+            commit("fix(api): handle 404", 1),
+            commit("docs: readme", 1),
+        ];
+        assert_eq!(
+            style_examples(&log, 2),
+            ["feat(ui): add dark mode", "fix(api): handle 404"]
+        );
+        assert!(style_examples(&log, 0).is_empty());
+    }
+
+    #[test]
+    fn style_examples_go_in_the_prompt_before_the_files() {
+        let d = draft("", vec![change("a", Some("+x\n"))]);
+        let p = build(&d, &Options::default(), &["feat(ui): add dark mode".into()]);
+        let at = p.find("feat(ui): add dark mode").unwrap();
+        assert!(at < p.find("Changed files:").unwrap());
+        assert!(p.contains("examples\nof style only") || p.contains("of style only"));
+        assert!(!build(&d, &Options::default(), &[]).contains("Recent commit subjects"));
     }
 }

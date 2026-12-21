@@ -46,6 +46,12 @@
       "title": "Diff sent to the model (KiB)",
       "description": "From 4 to 1024. Larger diffs are cut; the file list is always sent whole.",
       "default": 64
+    },
+    "historyExamples": {
+      "type": "integer",
+      "title": "Recent commits as style examples",
+      "description": "How many recent commit subjects of the repository to show the model, so the message matches their scopes and wording. 0 turns it off. Only subjects are sent, never diffs.",
+      "default": 10
     }
   }
 }
